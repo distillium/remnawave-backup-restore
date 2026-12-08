@@ -2127,6 +2127,33 @@ send_telegram_document() {
     return 1
 }
 
+# Prints the package manager this system has; fails if none of the known ones is present.
+detect_package_manager() {
+    local pm
+    for pm in apt-get dnf yum zypper pacman apk; do
+        if command -v "$pm" &> /dev/null; then
+            echo "$pm"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Installs packages with whatever package manager the system has.
+# Callers check the commands they need with `command -v` afterwards.
+install_packages() {
+    case "$(detect_package_manager)" in
+        apt-get) apt-get update -qq > /dev/null 2>&1
+                 apt-get install -y "$@" > /dev/null 2>&1 ;;
+        dnf)     dnf install -y "$@" > /dev/null 2>&1 ;;
+        yum)     yum install -y "$@" > /dev/null 2>&1 ;;
+        zypper)  zypper --non-interactive --quiet install "$@" > /dev/null 2>&1 ;;
+        pacman)  pacman -Sy --needed --noconfirm "$@" > /dev/null 2>&1 ;;
+        apk)     apk add --no-cache "$@" > /dev/null 2>&1 ;;
+        *)       return 1 ;;
+    esac
+}
+
 install_aws_cli() {
     if command -v aws &> /dev/null; then
         return 0
@@ -2158,7 +2185,7 @@ install_aws_cli() {
         print_message "INFO" "$(t s3_cli_fallback)"
         local tmp_dir=$(mktemp -d)
         if curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o "$tmp_dir/awscliv2.zip" 2>/dev/null; then
-            if command -v unzip &> /dev/null || apt-get install -y unzip > /dev/null 2>&1 || yum install -y unzip > /dev/null 2>&1; then
+            if command -v unzip &> /dev/null || install_packages unzip; then
                 unzip -q "$tmp_dir/awscliv2.zip" -d "$tmp_dir" > /dev/null 2>&1
                 if "$tmp_dir/aws/install" > /dev/null 2>&1; then
                     installed=true
@@ -2986,10 +3013,7 @@ install_age() {
         return 0
     fi
     print_message "INFO" "$(t enc_installing)"
-    if command -v apt-get &>/dev/null; then
-        apt-get update -qq > /dev/null 2>&1 || true
-        apt-get install -y age > /dev/null 2>&1 || true
-    fi
+    install_packages age || true
     if command -v age &>/dev/null && command -v age-keygen &>/dev/null; then
         return 0
     fi
@@ -3954,9 +3978,8 @@ setup_auto_send() {
 prepare_donate_qr() {
     local panel_status="$1" bot_status="$2"
     [[ "$panel_status" == "0" || "$bot_status" == "0" ]] || return 0
-    if ! command -v qrencode &>/dev/null && command -v apt-get &>/dev/null && [[ $EUID -eq 0 ]]; then
-        apt-get update -qq > /dev/null 2>&1 || true
-        apt-get install -y qrencode > /dev/null 2>&1 || true
+    if ! command -v qrencode &>/dev/null && [[ $EUID -eq 0 ]]; then
+        install_packages qrencode || true
     fi
     command -v qrencode &>/dev/null || return 0
     local f
@@ -6805,14 +6828,15 @@ if ! command -v jq &> /dev/null; then
         echo -e "${RED}❌ $(t jq_root)${RESET}"
         exit 1
     fi
-    if command -v apt-get &> /dev/null; then
-        apt-get update -qq > /dev/null 2>&1
-        apt-get install -y jq > /dev/null 2>&1 || { echo -e "${RED}❌ $(t jq_fail)${RESET}"; exit 1; }
-        print_message "SUCCESS" "$(t jq_installed)"
-    else
-        print_message "ERROR" "$(t jq_no_apt)"
+    if ! detect_package_manager > /dev/null; then
+        print_message "ERROR" "$(t jq_no_pm)"
         exit 1
     fi
+    if ! install_packages jq || ! command -v jq &> /dev/null; then
+        echo -e "${RED}❌ $(t jq_fail)${RESET}"
+        exit 1
+    fi
+    print_message "SUCCESS" "$(t jq_installed)"
 fi
 
 if [[ -z "$1" ]]; then
