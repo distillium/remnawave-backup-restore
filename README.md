@@ -223,11 +223,11 @@ Everything lives in `/opt/rw-backup-restore`: settings in `config.env`, backups 
 ## Support the Project
 
 <p align="center">
-  <a href="https://t.me/tribute/app?startapp=dRNM">
+  <a href="https://t.me/tribute/app?startapp=dXcN">
     <img src="https://img.shields.io/badge/Donate-Telegram%20Mini%20App-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Donate via Telegram">
   </a>
   &nbsp;
-  <a href="https://web.tribute.tg/d/RNM">
+  <a href="https://web.tribute.tg/d/XcN">
     <img src="https://img.shields.io/badge/Donate-Tribute%20Web-8A2BE2?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Donate via Tribute Web">
   </a>
 </p>
