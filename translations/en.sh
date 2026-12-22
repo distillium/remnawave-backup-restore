@@ -875,7 +875,7 @@ L[jq_installing]="Installing jq package for JSON parsing..."
 L[jq_root]="Error: Root privileges required to install jq. Please install jq manually (e.g., sudo apt-get install jq) or run script with sudo."
 L[jq_installed]="jq successfully installed."
 L[jq_fail]="Error: Failed to install jq."
-L[jq_no_apt]="apt-get package manager not found. Install jq manually."
+L[jq_no_pm]="No supported package manager found (apt-get, dnf, yum, zypper, pacman, apk). Install jq manually."
 L[jq_bad_usage]="Invalid usage. Available commands:"
 
 # ===== Symlink =====
