@@ -5,9 +5,9 @@ set -e
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:$PATH"
 export REQUESTS_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
 
-VERSION="4.5.2"
+VERSION="4.5.3"
 PG_LATEST_MAJOR=19
-DONATE_URL="https://t.me/tribute/app?startapp=dRNM"
+DONATE_URL="https://t.me/tribute/app?startapp=dXcN"
 GITHUB_URL="https://github.com/distillium/remnawave-backup-restore"
 INSTALL_DIR="/opt/rw-backup-restore"
 BACKUP_DIR="$INSTALL_DIR/backup"
