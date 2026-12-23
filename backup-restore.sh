@@ -48,6 +48,9 @@ TG_MESSAGE_THREAD_ID=""
 TG_PROXY=""
 UPDATE_AVAILABLE=false
 AUTO_UPDATE="false"
+COMPRESSION_ALGORITHM="gzip"
+COMPRESSION_LEVEL=9
+BACKUP_NAME_RE='remnawave_backup_[^/]*[.]tar[.](gz|zst)([.]age)?'
 ENCRYPT_ENABLED="false"
 ENCRYPT_PUBLIC_KEY=""
 BACKUP_EXCLUDE_PATTERNS="*.log *.tmp .git"
@@ -108,6 +111,20 @@ download_translations() {
 load_language() {
     local lang="${1:-ru}"
     local lang_file="$TRANSLATIONS_DIR/${lang}.sh"
+    # Older translation bundles may predate compression settings.
+    if [[ "$lang" == ru ]]; then
+        L[cmp_title]="Сжатие бэкапов"
+        L[cmp_hint]="Более высокий уровень обычно требует больше времени."
+        L[cmp_level]="Уровень сжатия, Enter для отмены"
+        L[cmp_invalid]="Проверьте алгоритм и уровень сжатия."
+        L[cmp_missing]="Для этого формата установите пакет"
+    else
+        L[cmp_title]="Backup compression"
+        L[cmp_hint]="Higher levels usually take longer."
+        L[cmp_level]="Compression level, Enter to cancel"
+        L[cmp_invalid]="Check the compression algorithm and level."
+        L[cmp_missing]="Install the following package for this format:"
+    fi
     if [[ -f "$lang_file" ]]; then
         source "$lang_file"
     elif [[ -f "$TRANSLATIONS_DIR/ru.sh" ]]; then
@@ -643,15 +660,119 @@ _remove_volume_if_exists() {
     return 0
 }
 
+_valid_compression() {
+    case "$1" in
+        gzip) [[ "$2" =~ ^[1-9]$ ]] ;;
+        zstd) [[ "$2" =~ ^([1-9]|1[0-9])$ ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+_require_compressor() {
+    command -v "$1" >/dev/null && return 0
+    print_message "ERROR" "$(t cmp_missing) $1"
+    return 1
+}
+
+configure_compression() {
+    local selection algorithm level max=9
+    clear
+    echo "$(t cmp_title) ($COMPRESSION_ALGORITHM, $COMPRESSION_LEVEL)"
+    echo "$(t cmp_hint)"
+    ui_menu_reset
+    ui_menu_add 1 "gzip (1–9)"
+    ui_menu_add 2 "zstd (1–19)"
+    ui_menu_gap
+    ui_menu_add 0 "$(t back)"
+    ui_menu_choose selection
+    case "$selection" in
+        1) algorithm=gzip ;;
+        2) algorithm=zstd; max=19 ;;
+        3) algorithm=gpg ;;
+        *) return 0 ;;
+    esac
+    if ! _require_compressor "$algorithm"; then
+        read -rp "$(t press_enter)"
+        return 0
+    fi
+    while read -rp "$(t cmp_level) (1–$max): " level; do
+        [[ -n "$level" ]] || return 0
+        if _valid_compression "$algorithm" "$level"; then
+            COMPRESSION_ALGORITHM="$algorithm"
+            COMPRESSION_LEVEL="$level"
+            save_config
+            return 0
+        fi
+        print_message "ERROR" "$(t cmp_invalid)"
+    done
+}
+
+_compress() {
+    case "$COMPRESSION_ALGORITHM" in
+        gzip) gzip -c "-$COMPRESSION_LEVEL" ;;
+        zstd) zstd -qc "-$COMPRESSION_LEVEL" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Restore according to the archive name, even after settings have changed.
+_decompress() {
+    case "${1%.age}" in
+        *.gz) gzip -dc ;;
+        *.zst) zstd -qdc ;;
+        *.sql) cat ;;
+        *) return 1 ;;
+    esac
+}
+
+_pack_tar() {
+    local output="$1"
+    shift
+    tar -I "$COMPRESSION_ALGORITHM -$COMPRESSION_LEVEL" -cf "$output" "$@"
+}
+
+_pack_directory() {
+    local dest="$1" dir="$2" pattern
+    local -a excludes=() patterns
+    read -ra patterns <<< "$BACKUP_EXCLUDE_PATTERNS"
+    for pattern in "${patterns[@]}"; do
+        excludes+=("--exclude=$pattern")
+    done
+    _pack_tar "$dest" --warning=no-file-changed "${excludes[@]}" -C "$(dirname "$dir")" -- "$(basename "$dir")"
+}
+
+_extract_tar() (
+    set -o pipefail
+    local name="$1"
+    shift
+    _decompress "$name" | tar -xf - "$@"
+)
+
+_check_archive() {
+    case "$1" in
+        *.gz) gzip -t "$1" ;;
+        *.zst) zstd -qt "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+_find_backups() {
+    find "$BACKUP_DIR" -maxdepth 1 -type f -regextype posix-extended -regex ".*/$BACKUP_NAME_RE" "$@"
+}
+
+_find_part() {
+    find "$1" -maxdepth 1 -type f \( -name "$2.gz" -o -name "$2.zst" \) -print -quit
+}
+
 _dump_pg_version() {
     local f="$1"
-    { if [[ "$f" == *.gz ]]; then gunzip -c "$f" 2>/dev/null; else cat "$f" 2>/dev/null; fi; } \
+    _decompress "$f" < "$f" 2>/dev/null \
         | head -n 2000 | sed -n 's/^-- Dumped by pg_dump.* version \([0-9][0-9.]*\).*/\1/p' | head -n 1
 }
 
 _dump_has_restrict() {
     local f="$1"
-    { if [[ "$f" == *.gz ]]; then gunzip -c "$f" 2>/dev/null; else cat "$f" 2>/dev/null; fi; } \
+    _decompress "$f" < "$f" 2>/dev/null \
         | head -n 2000 | grep -q '^\\restrict '
 }
 
@@ -759,8 +880,8 @@ create_bot_backup() {
         return 0
     fi
 
-    local BOT_BACKUP_FILE_DB="bot_dump_${TIMESTAMP}.sql.gz"
-    local BOT_DIR_ARCHIVE="bot_dir_${TIMESTAMP}.tar.gz"
+    local BOT_BACKUP_FILE_DB="bot_dump_${TIMESTAMP}.sql.$compression_ext"
+    local BOT_DIR_ARCHIVE="bot_dir_${TIMESTAMP}.tar.$compression_ext"
     
     if ! docker inspect "$BOT_CONTAINER_NAME" > /dev/null 2>&1 || ! docker container inspect -f '{{.State.Running}}' "$BOT_CONTAINER_NAME" 2>/dev/null | grep -q "true"; then
         print_message "WARN" "$(t cbot_not_running)"
@@ -769,7 +890,7 @@ create_bot_backup() {
     fi
     
     ui_spin_start "$(t cbot_dumping)"
-    if ! ( set -o pipefail; docker exec "$BOT_CONTAINER_NAME" pg_dumpall -c -U "$BOT_BACKUP_DB_USER" | gzip -9 > "$BACKUP_DIR/$BOT_BACKUP_FILE_DB" ); then
+    if ! ( set -o pipefail; docker exec "$BOT_CONTAINER_NAME" pg_dumpall -c -U "$BOT_BACKUP_DB_USER" | _compress > "$BACKUP_DIR/$BOT_BACKUP_FILE_DB" ); then
         rm -f "$BACKUP_DIR/$BOT_BACKUP_FILE_DB"
         print_message "ERROR" "$(t cbot_dump_err)"
         BACKUP_WARNINGS+=("$(t cbot_skipped_tg) $(t cbot_why_dump)")
@@ -788,9 +909,9 @@ create_bot_backup() {
         if docker container inspect -f '{{.State.Running}}' "$AI_CONTAINER" 2>/dev/null | grep -q "true"; then
             local AI_DB_USER AI_DB_NAME
             read -r AI_DB_USER AI_DB_NAME <<< "$(_container_pg_identity "$AI_CONTAINER")"
-            local BOT_AI_DUMP_FILE="bot_assistant_dump_${TIMESTAMP}.sql.gz"
+            local BOT_AI_DUMP_FILE="bot_assistant_dump_${TIMESTAMP}.sql.$compression_ext"
             ui_spin_start "$(t cbot_ai_dumping)"
-            if ( set -o pipefail; docker exec "$AI_CONTAINER" pg_dump -c --if-exists -U "$AI_DB_USER" -d "$AI_DB_NAME" | gzip -9 > "$BACKUP_DIR/$BOT_AI_DUMP_FILE" ); then
+            if ( set -o pipefail; docker exec "$AI_CONTAINER" pg_dump -c --if-exists -U "$AI_DB_USER" -d "$AI_DB_NAME" | _compress > "$BACKUP_DIR/$BOT_AI_DUMP_FILE" ); then
                 bot_items+=("$BOT_AI_DUMP_FILE")
                 print_message "SUCCESS" "$(t cbot_ai_dumped)"
             else
@@ -803,13 +924,8 @@ create_bot_backup() {
     
     if [ -d "$BOT_BACKUP_PATH" ]; then
         ui_spin_start "$(t cbot_archiving) ${BOLD}${BOT_BACKUP_PATH}${RESET}..."
-        local exclude_args=""
-        for pattern in $BACKUP_EXCLUDE_PATTERNS; do
-            exclude_args+="--exclude=$pattern "
-        done
-        
         local bot_tar_exit=0
-        eval "tar --warning=no-file-changed -czf '$BACKUP_DIR/$BOT_DIR_ARCHIVE' $exclude_args -C '$(dirname "$BOT_BACKUP_PATH")' '$(basename "$BOT_BACKUP_PATH")'" || bot_tar_exit=$?
+        _pack_directory "$BACKUP_DIR/$BOT_DIR_ARCHIVE" "$BOT_BACKUP_PATH" || bot_tar_exit=$?
         if [[ $bot_tar_exit -lt 2 ]]; then
             print_message "SUCCESS" "$(t cbot_archived)"
         else
@@ -837,9 +953,9 @@ create_bot_backup() {
 restore_bot_backup() {
     local temp_restore_dir="$1"
     
-    local BOT_DUMP_FILE=$(find "$temp_restore_dir" -name "bot_dump_*.sql.gz" | head -n 1)
-    local BOT_DIR_ARCHIVE=$(find "$temp_restore_dir" -name "bot_dir_*.tar.gz" | head -n 1)
-    local AI_DUMP_FILE=$(find "$temp_restore_dir" -name "bot_assistant_dump_*.sql.gz" | head -n 1)
+    local BOT_DUMP_FILE=$(_find_part "$temp_restore_dir" "bot_dump_*.sql")
+    local BOT_DIR_ARCHIVE=$(_find_part "$temp_restore_dir" "bot_dir_*.tar")
+    local AI_DUMP_FILE=$(_find_part "$temp_restore_dir" "bot_assistant_dump_*.sql")
     
     if [[ -z "$BOT_DUMP_FILE" && -z "$BOT_DIR_ARCHIVE" && -z "$AI_DUMP_FILE" ]]; then
         return 2
@@ -1051,7 +1167,7 @@ restore_bot_backup() {
             local temp_extract_dir="$BACKUP_DIR/bot_extract_temp_$$"
             mkdir -p "$temp_extract_dir"
 
-            if tar -xzf "$BOT_DIR_ARCHIVE" -C "$temp_extract_dir"; then
+            if tar -xf "$BOT_DIR_ARCHIVE" -C "$temp_extract_dir"; then
                 local extracted_dir=$(find "$temp_extract_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)
 
                 if [[ -n "$extracted_dir" && -d "$extracted_dir" ]]; then
@@ -1146,9 +1262,9 @@ restore_bot_backup() {
     
         if [[ -n "$BOT_DUMP_FILE" ]]; then
             ui_spin_start "$(t rbot_restore_db)"
-            local BOT_DUMP_UNCOMPRESSED="${BOT_DUMP_FILE%.gz}"
+            local BOT_DUMP_UNCOMPRESSED="${BOT_DUMP_FILE%.*}"
         
-            if ! gunzip "$BOT_DUMP_FILE"; then
+            if ! _decompress "$BOT_DUMP_FILE" < "$BOT_DUMP_FILE" > "$BOT_DUMP_UNCOMPRESSED"; then
                 print_message "ERROR" "$(t rbot_gunzip_fail)"
                 return 1
             fi
@@ -1224,7 +1340,7 @@ restore_bot_backup() {
             read -r AI_DB_USER AI_DB_NAME <<< "$(_container_pg_identity "$AI_CONTAINER")"
 
             mkdir -p "$temp_restore_dir"
-            if ! gunzip -c "$AI_DUMP_FILE" | docker exec -i "$AI_CONTAINER" psql -q -U "$AI_DB_USER" -d "$AI_DB_NAME" > /dev/null 2> "$temp_restore_dir/restore_ai_errors.log"; then
+            if ! ( set -o pipefail; _decompress "$AI_DUMP_FILE" < "$AI_DUMP_FILE" | docker exec -i "$AI_CONTAINER" psql -q -U "$AI_DB_USER" -d "$AI_DB_NAME" > /dev/null 2> "$temp_restore_dir/restore_ai_errors.log" ); then
                 print_message "ERROR" "$(t rbot_ai_db_err)"
                 if [[ -s "$temp_restore_dir/restore_ai_errors.log" ]]; then
                     print_message "WARN" "${YELLOW}$(t rbot_err_log)${RESET}"
@@ -1331,6 +1447,8 @@ DB_SSL_MODE="$DB_SSL_MODE"
 DB_POSTGRES_VERSION="$DB_POSTGRES_VERSION"
 LANG_CODE="$LANG_CODE"
 AUTO_UPDATE="$AUTO_UPDATE"
+COMPRESSION_ALGORITHM="$COMPRESSION_ALGORITHM"
+COMPRESSION_LEVEL="$COMPRESSION_LEVEL"
 ENCRYPT_ENABLED="$ENCRYPT_ENABLED"
 ENCRYPT_PUBLIC_KEY="$ENCRYPT_PUBLIC_KEY"
 EOF
@@ -1719,8 +1837,8 @@ create_panel_db_dump() {
             fi
             
             local docker_error_log=$(mktemp)
-            docker exec "remnawave-db" pg_dumpall -c -U "$DB_USER" 2>"$docker_error_log" | gzip -9 > "$dump_file"
-            local dump_exit_code=${PIPESTATUS[0]}
+            docker exec "remnawave-db" pg_dumpall -c -U "$DB_USER" 2>"$docker_error_log" | _compress > "$dump_file"
+            local dump_exit_code=$(( PIPESTATUS[0] | PIPESTATUS[1] ))
             if [[ $dump_exit_code -ne 0 ]]; then
                 LAST_DB_ERROR=$(cat "$docker_error_log" 2>/dev/null | head -5 | tr '\n' ' ')
                 rm -f "$docker_error_log"
@@ -1744,9 +1862,9 @@ create_panel_db_dump() {
                 -e PGSSLMODE="$DB_SSL_MODE" \
                 "$pg_image" \
                 pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
-                --clean --if-exists 2>"$pg_dump_error_log" | gzip -9 > "$dump_file"
+                --clean --if-exists 2>"$pg_dump_error_log" | _compress > "$dump_file"
             
-            local pg_dump_exit_code=${PIPESTATUS[0]}
+            local pg_dump_exit_code=$(( PIPESTATUS[0] | PIPESTATUS[1] ))
             
             if [[ $pg_dump_exit_code -ne 0 ]]; then
                 print_message "ERROR" "$(t db_dump_err)"
@@ -2634,7 +2752,7 @@ cleanup_s3_old_backups() {
                 AWS_SECRET_ACCESS_KEY="$s3_secret" \
                 AWS_DEFAULT_REGION="$s3_region" \
                 aws s3 ls "s3://${s3_bucket}/${s3_prefix_arg}" \
-                $s3_endpoint_arg 2>/dev/null | grep "remnawave_backup_.*\.tar\.gz")
+                $s3_endpoint_arg 2>/dev/null | grep -E "$BACKUP_NAME_RE$")
 
     if [[ -z "$file_list" ]]; then
         return 0
@@ -3263,7 +3381,7 @@ _release_run_lock() {
 
 _estimate_backup_bytes() {
     local last=0 dirs=0
-    last=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'remnawave_backup_*' -printf '%T@ %s\n' 2>/dev/null \
+    last=$(_find_backups -printf '%T@ %s\n' 2>/dev/null \
         | sort -n | tail -n 1 | awk '{print $2+0}')
     last=$(( ${last:-0} * 3 ))
     if [[ "$SKIP_PANEL_BACKUP" != "true" ]] && _panel_configured; then
@@ -3345,11 +3463,11 @@ _verify_backup_parts() {
     local item f
     for item in "${BACKUP_ITEMS[@]}"; do
         f="$BACKUP_DIR/$item"
-        if [[ "$item" == *.gz ]] && ! gzip -t "$f" 2>/dev/null; then
+        if [[ "$item" == *.gz || "$item" == *.zst ]] && ! _check_archive "$f" 2>/dev/null; then
             VERIFY_FAIL="$item — $(t vf_bad_archive)"
             return 1
         fi
-        if [[ "$item" == *.sql.gz ]] && ! zcat "$f" 2>/dev/null | tail -c 1024 | grep -q "dump complete"; then
+        if [[ "$item" == *.sql.* ]] && ! _decompress "$f" < "$f" 2>/dev/null | tail -c 1024 | grep -q "dump complete"; then
             VERIFY_FAIL="$item — $(t vf_incomplete_dump)"
             return 1
         fi
@@ -3387,6 +3505,16 @@ _create_backup_run() {
         [[ -t 0 ]] || send_telegram_message "❌ $(t bk_nothing)" "None" || true
         return 1
     fi
+    if ! _valid_compression "$COMPRESSION_ALGORITHM" "$COMPRESSION_LEVEL"; then
+        print_message "ERROR" "$(t cmp_invalid)"
+        return 1
+    fi
+    if ! _require_compressor "$COMPRESSION_ALGORITHM"; then
+        [[ -t 0 ]] || send_telegram_message "❌ $(t cmp_missing) $COMPRESSION_ALGORITHM" "None" || true
+        return 1
+    fi
+    local compression_ext=gz
+    [[ "$COMPRESSION_ALGORITHM" == zstd ]] && compression_ext=zst
     _check_backup_space || return 1
     print_message "INFO" "$(t bk_starting)"
     echo ""
@@ -3400,7 +3528,7 @@ _create_backup_run() {
     
     REMNAWAVE_VERSION=$(get_remnawave_version)
     TIMESTAMP=$(date +%Y-%m-%d"_"%H_%M_%S)
-    BACKUP_FILE_DB="dump_${TIMESTAMP}.sql.gz"
+    BACKUP_FILE_DB="dump_${TIMESTAMP}.sql.$compression_ext"
 
     local backup_scope_tag="full"
     if [[ "$SKIP_PANEL_BACKUP" == "true" && "$BOT_BACKUP_ENABLED" == "true" ]]; then
@@ -3408,7 +3536,7 @@ _create_backup_run() {
     elif [[ "$SKIP_PANEL_BACKUP" != "true" && "$BOT_BACKUP_ENABLED" != "true" ]]; then
         backup_scope_tag="panel"
     fi
-    BACKUP_FILE_FINAL="remnawave_backup_${backup_scope_tag}_${TIMESTAMP}.tar.gz"
+    BACKUP_FILE_FINAL="remnawave_backup_${backup_scope_tag}_${TIMESTAMP}.tar.$compression_ext"
     
     mkdir -p "$BACKUP_DIR" || { 
         echo -e "${RED}❌ $(t bk_mkdir_err) ${BOLD}$BACKUP_DIR${RESET}.${RESET}"
@@ -3442,18 +3570,13 @@ _create_backup_run() {
         echo ""
         
         print_message "INFO" "$(t bk_archiving)"
-        REMNAWAVE_DIR_ARCHIVE="remnawave_dir_${TIMESTAMP}.tar.gz"
+        REMNAWAVE_DIR_ARCHIVE="remnawave_dir_${TIMESTAMP}.tar.$compression_ext"
         
         if [ -d "$REMNALABS_ROOT_DIR" ]; then
             ui_spin_start "$(t bk_arch_dir) ${BOLD}${REMNALABS_ROOT_DIR}${RESET}..."
             
-            local exclude_args=""
-            for pattern in $BACKUP_EXCLUDE_PATTERNS; do
-                exclude_args+="--exclude=$pattern "
-            done
-            
             local rw_tar_exit=0
-            eval "tar --warning=no-file-changed -czf '$BACKUP_DIR/$REMNAWAVE_DIR_ARCHIVE' $exclude_args -C '$(dirname "$REMNALABS_ROOT_DIR")' '$(basename "$REMNALABS_ROOT_DIR")'" || rw_tar_exit=$?
+            _pack_directory "$BACKUP_DIR/$REMNAWAVE_DIR_ARCHIVE" "$REMNALABS_ROOT_DIR" || rw_tar_exit=$?
             if [[ $rw_tar_exit -lt 2 ]]; then
                 print_message "SUCCESS" "$(t bk_arch_ok)"
                 BACKUP_ITEMS=("$BACKUP_FILE_DB" "$REMNAWAVE_DIR_ARCHIVE")
@@ -3513,7 +3636,7 @@ METAEOF
     
     ui_spin_start "$(t bk_packing)"
     local STATUS=0
-    tar -czf "$BACKUP_DIR/$BACKUP_FILE_FINAL" -C "$BACKUP_DIR" "${BACKUP_ITEMS[@]}" || STATUS=$?
+    _pack_tar "$BACKUP_DIR/$BACKUP_FILE_FINAL" -C "$BACKUP_DIR" "${BACKUP_ITEMS[@]}" || STATUS=$?
     if [[ $STATUS -ne 0 ]]; then
         ui_spin_stop
         echo -e "${RED}❌ $(t bk_final_err) ${BOLD}$STATUS${RESET}.${RESET}"
@@ -3522,7 +3645,7 @@ METAEOF
         send_telegram_message "$error_msg" "None" || true
         exit $STATUS
     fi
-    if ! gzip -t "$BACKUP_DIR/$BACKUP_FILE_FINAL" 2>/dev/null; then
+    if ! _check_archive "$BACKUP_DIR/$BACKUP_FILE_FINAL" 2>/dev/null; then
         VERIFY_FAIL="$BACKUP_FILE_FINAL — $(t vf_bad_archive)"
         _verify_failed
     fi
@@ -3703,13 +3826,13 @@ METAEOF
             print_message "INFO" "$(printf "$(t bk_retention)" "$(_retention_display "$RETAIN_BACKUPS_VALUE" "$RETAIN_BACKUPS_UNIT")")"
         fi
         if [[ "$RETAIN_BACKUPS_UNIT" == "count" ]]; then
-            find "$BACKUP_DIR" -maxdepth 1 -type f \( -name "remnawave_backup_*.tar.gz" -o -name "remnawave_backup_*.tar.gz.age" \) -printf '%T@ %p\n' \
+            _find_backups -printf '%T@ %p\n' \
                 | sort -rn | awk -v keep="$RETAIN_BACKUPS_VALUE" 'NR > keep { sub(/^[^ ]+ /, ""); print }' \
                 | while IFS= read -r old_file; do rm -f -- "$old_file"; done
         elif [[ "$RETAIN_BACKUPS_UNIT" == "hours" ]]; then
-            find "$BACKUP_DIR" -maxdepth 1 \( -name "remnawave_backup_*.tar.gz" -o -name "remnawave_backup_*.tar.gz.age" \) -mmin +$((RETAIN_BACKUPS_VALUE * 60)) -delete
+            _find_backups -mmin +$((RETAIN_BACKUPS_VALUE * 60)) -delete
         else
-            find "$BACKUP_DIR" -maxdepth 1 \( -name "remnawave_backup_*.tar.gz" -o -name "remnawave_backup_*.tar.gz.age" \) -mmin +$((RETAIN_BACKUPS_VALUE * 24 * 60)) -delete
+            _find_backups -mmin +$((RETAIN_BACKUPS_VALUE * 24 * 60)) -delete
         fi
         print_message "SUCCESS" "$(t bk_retention_ok)"
     fi
@@ -4211,7 +4334,7 @@ _restore_backup_run() {
                 return
             fi
 
-            s3_file_list=$(echo "$s3_ls_out" | grep "remnawave_backup_.*\.tar\.gz" | sort -r || true)
+            s3_file_list=$(echo "$s3_ls_out" | grep -E "$BACKUP_NAME_RE$" | sort -r || true)
 
             if [[ -z "$s3_file_list" ]]; then
                 print_message "ERROR" "$(t rs_s3_no_files)"
@@ -4277,6 +4400,11 @@ _restore_backup_run() {
         print_message "INFO" "$(t rs_s3_stream) ${BOLD}${S3_RESTORE_FILE}${RESET}..."
 
         local s3_stream_ok=true
+        if [[ "${S3_RESTORE_FILE%.age}" == *.zst ]] && ! _require_compressor zstd; then
+            rm -rf "$temp_restore_dir"
+            read -rp "$(t press_enter_back)"
+            return
+        fi
         if [[ "$S3_RESTORE_FILE" == *.age ]]; then
             if ! install_age || ! prompt_age_private_key; then
                 print_message "ERROR" "$(t enc_restore_no_key)"
@@ -4292,7 +4420,7 @@ _restore_backup_run() {
              aws s3 cp "s3://${S3_RESTORE_BUCKET}/${S3_RESTORE_KEY}" - \
              $S3_RESTORE_ENDPOINT_ARG 2>/dev/null \
              | age -d -i <(printf '%s\n' "$AGE_PRIVATE_KEY") \
-             | tar -xzf - -C "$temp_restore_dir") || s3_stream_ok=false
+             | _extract_tar "$S3_RESTORE_FILE" -C "$temp_restore_dir") || s3_stream_ok=false
             [[ "$s3_stream_ok" == "true" ]] && RESTORE_AGE_PUBLIC=$(printf '%s\n' "$AGE_PRIVATE_KEY" | _age_public_from_private)
             AGE_PRIVATE_KEY=""
             [[ "$s3_stream_ok" == "false" ]] && print_message "ERROR" "$(t enc_decrypt_failed)"
@@ -4304,7 +4432,7 @@ _restore_backup_run() {
              AWS_DEFAULT_REGION="$S3_RESTORE_REGION" \
              aws s3 cp "s3://${S3_RESTORE_BUCKET}/${S3_RESTORE_KEY}" - \
              $S3_RESTORE_ENDPOINT_ARG 2>/dev/null \
-             | tar -xzf - -C "$temp_restore_dir") || s3_stream_ok=false
+             | _extract_tar "$S3_RESTORE_FILE" -C "$temp_restore_dir") || s3_stream_ok=false
         fi
         if [[ "$s3_stream_ok" != "true" ]]; then
             print_message "ERROR" "$(t rs_s3_stream_err)"
@@ -4319,16 +4447,15 @@ _restore_backup_run() {
         print_message "INFO" "$(t rs_place_file) ${BOLD}${BACKUP_DIR}${RESET}"
         echo ""
 
-        if ! compgen -G "$BACKUP_DIR/remnawave_backup_*.tar.gz" > /dev/null && ! compgen -G "$BACKUP_DIR/remnawave_backup_*.tar.gz.age" > /dev/null; then
+        readarray -t SORTED_BACKUP_FILES < <(
+            _find_backups -printf "%T@ %p\n" | sort -nr | cut -d' ' -f2-
+        )
+        if (( ${#SORTED_BACKUP_FILES[@]} == 0 )); then
             print_message "ERROR" "$(t rs_no_files) ${BOLD}${BACKUP_DIR}${RESET}."
             rm -rf "$temp_restore_dir"
             read -rp "$(t press_enter_back)"
             return
         fi
-
-        readarray -t SORTED_BACKUP_FILES < <(
-            find "$BACKUP_DIR" -maxdepth 1 \( -name "remnawave_backup_*.tar.gz" -o -name "remnawave_backup_*.tar.gz.age" \) -printf "%T@ %p\n" | sort -nr | cut -d' ' -f2-
-        )
 
         echo ""
         echo "$(t rs_select_file)"
@@ -4356,6 +4483,11 @@ _restore_backup_run() {
         clear
 
         local local_extract_ok=true
+        if [[ "${SELECTED_BACKUP%.age}" == *.zst ]] && ! _require_compressor zstd; then
+            rm -rf "$temp_restore_dir"
+            read -rp "$(t press_enter_back)"
+            return
+        fi
         if [[ "$SELECTED_BACKUP" == *.age ]]; then
             if ! install_age || ! prompt_age_private_key; then
                 print_message "ERROR" "$(t enc_restore_no_key)"
@@ -4364,13 +4496,13 @@ _restore_backup_run() {
                 return
             fi
             ui_spin_start "$(t rs_unpacking)"
-            (set -o pipefail; age -d -i <(printf '%s\n' "$AGE_PRIVATE_KEY") "$SELECTED_BACKUP" | tar -xzf - -C "$temp_restore_dir") || local_extract_ok=false
+            (set -o pipefail; age -d -i <(printf '%s\n' "$AGE_PRIVATE_KEY") "$SELECTED_BACKUP" | _extract_tar "$SELECTED_BACKUP" -C "$temp_restore_dir") || local_extract_ok=false
             [[ "$local_extract_ok" == "true" ]] && RESTORE_AGE_PUBLIC=$(printf '%s\n' "$AGE_PRIVATE_KEY" | _age_public_from_private)
             AGE_PRIVATE_KEY=""
             [[ "$local_extract_ok" == "false" ]] && print_message "ERROR" "$(t enc_decrypt_failed)"
         else
             ui_spin_start "$(t rs_unpacking)"
-            tar -xzf "$SELECTED_BACKUP" -C "$temp_restore_dir" || local_extract_ok=false
+            _extract_tar "$SELECTED_BACKUP" -C "$temp_restore_dir" < "$SELECTED_BACKUP" || local_extract_ok=false
         fi
         if [[ "$local_extract_ok" != "true" ]]; then
             print_message "ERROR" "$(t rs_unpack_err)"
@@ -4513,9 +4645,9 @@ _restore_backup_run() {
     fi
 
     local PANEL_DUMP
-    PANEL_DUMP=$(find "$temp_restore_dir" -name "dump_*.sql.gz" | head -n 1)
+    PANEL_DUMP=$(_find_part "$temp_restore_dir" "dump_*.sql")
     local PANEL_DIR_ARCHIVE
-    PANEL_DIR_ARCHIVE=$(find "$temp_restore_dir" -name "remnawave_dir_*.tar.gz" | head -n 1)
+    PANEL_DIR_ARCHIVE=$(_find_part "$temp_restore_dir" "remnawave_dir_*.tar")
 
     local PANEL_STATUS=2 
     local BOT_STATUS=2
@@ -4584,7 +4716,7 @@ _restore_backup_run() {
                 mkdir -p "$REMNALABS_ROOT_DIR"
                 local extract_dir="$BACKUP_DIR/extract_temp_$$"
                 mkdir -p "$extract_dir"
-                tar -xzf "$PANEL_DIR_ARCHIVE" -C "$extract_dir"
+                tar -xf "$PANEL_DIR_ARCHIVE" -C "$extract_dir" || return 1
                 local extracted_dir
                 extracted_dir=$(find "$extract_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)
                 cp -rf "$extracted_dir"/. "$REMNALABS_ROOT_DIR/"
@@ -4649,8 +4781,11 @@ _restore_backup_run() {
                 fi
 
                 ui_spin_start "$(t rs_restoring_db)"
-                gunzip "$PANEL_DUMP"
-                local sql_file="${PANEL_DUMP%.gz}"
+                local sql_file="${PANEL_DUMP%.*}"
+                if ! _decompress "$PANEL_DUMP" < "$PANEL_DUMP" > "$sql_file"; then
+                    print_message "ERROR" "$(t rs_unpack_err)"
+                    return 1
+                fi
                 local restore_log="$temp_restore_dir/restore_errors.log"
 
                 local restore_db_name
@@ -5189,6 +5324,7 @@ configure_settings() {
         ui_menu_add 2 "$(t enc_title)"
         ui_menu_add 3 "$(t st_lang)"
         ui_menu_add 4 "$(t st_auto_update)"
+        ui_menu_add 5 "$(t cmp_title) ($COMPRESSION_ALGORITHM, $COMPRESSION_LEVEL)"
         ui_menu_gap
         ui_menu_add 0 "$(t back)"
         ui_menu_choose choice
@@ -5198,6 +5334,7 @@ configure_settings() {
             2) configure_encryption ;;
             3) settings_language ;;
             4) settings_autoupdate ;;
+            5) configure_compression ;;
             0) break ;;
         esac
     done
@@ -5901,10 +6038,10 @@ create_extra_backup() {
     done < <(_extra_list)
     [[ ${#included[@]} -eq 0 ]] && return 0
 
-    local archive="extra_${TIMESTAMP}.tar.gz"
+    local archive="extra_${TIMESTAMP}.tar.$compression_ext"
     ui_spin_start "$(t ex_archiving)"
     local rc=0
-    tar --warning=no-file-changed --numeric-owner -czpf "$BACKUP_DIR/$archive" -C / -- "${rels[@]}" || rc=$?
+    _pack_tar "$BACKUP_DIR/$archive" --warning=no-file-changed --numeric-owner -p -C / -- "${rels[@]}" || rc=$?
     if [[ $rc -ge 2 ]]; then
         ui_spin_stop
         rm -f "$BACKUP_DIR/$archive"
@@ -5925,7 +6062,7 @@ create_extra_backup() {
 
 restore_extra_files() {
     local dir="$1" archive list
-    archive=$(find "$dir" -maxdepth 1 -name "extra_*.tar.gz" | head -n 1)
+    archive=$(_find_part "$dir" "extra_*.tar")
     list="$dir/extra_paths.list"
     [[ -n "$archive" && -f "$list" ]] || return 2
 
@@ -5982,7 +6119,7 @@ restore_extra_files() {
             fi
             saved=true
         fi
-        if tar --numeric-owner -xzpf "$archive" -C / -- "$rel"; then
+        if tar --numeric-owner -xpf "$archive" -C / -- "$rel"; then
             print_message "SUCCESS" "$(t ex_rs_ok) ${BOLD}$p${RESET}"
             ok=$((ok + 1))
         else
@@ -6706,7 +6843,7 @@ show_status_card() {
         db_val="${BOLD}$(t sum_db_docker)"
     fi
 
-    newest=$(find "$BACKUP_DIR" -maxdepth 1 \( -name "remnawave_backup_*.tar.gz" -o -name "remnawave_backup_*.tar.gz.age" \) -printf "%T@ %s %p\n" 2>/dev/null | sort -nr | head -1)
+    newest=$(_find_backups -printf "%T@ %s %p\n" 2>/dev/null | sort -nr | head -1)
     if [[ -n "$newest" ]]; then
         local ts size
         ts=${newest%%.*}
