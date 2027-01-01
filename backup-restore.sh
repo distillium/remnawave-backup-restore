@@ -36,6 +36,7 @@ S3_BUCKET=""
 S3_REGION=""
 S3_PREFIX=""
 UPLOAD_METHOD="telegram"
+S3_BACKUP_NOTIFY_MODE="all"
 DB_CONNECTION_TYPE="docker"
 DB_HOST=""
 DB_PORT="5432"
@@ -1256,6 +1257,7 @@ BOT_TOKEN="$BOT_TOKEN"
 CHAT_ID="$CHAT_ID"
 DB_USER="$DB_USER"
 UPLOAD_METHOD="$UPLOAD_METHOD"
+S3_BACKUP_NOTIFY_MODE="$S3_BACKUP_NOTIFY_MODE"
 
 S3_ENDPOINT="$S3_ENDPOINT"
 S3_ACCESS_KEY="$S3_ACCESS_KEY"
@@ -1345,6 +1347,7 @@ load_or_create_config() {
         echo ""
 
         UPLOAD_METHOD=${UPLOAD_METHOD:-telegram}
+        S3_BACKUP_NOTIFY_MODE=${S3_BACKUP_NOTIFY_MODE:-all}
         DB_USER=${DB_USER:-postgres}
         CRON_TIMES=${CRON_TIMES:-}
         REMNALABS_ROOT_DIR=${REMNALABS_ROOT_DIR:-}
@@ -1429,6 +1432,14 @@ load_or_create_config() {
         
         local config_updated=false
 
+        case "$S3_BACKUP_NOTIFY_MODE" in
+            all|errors_only) ;;
+            *)
+                print_message "WARN" "$(t cfg_s3_notify_invalid)"
+                S3_BACKUP_NOTIFY_MODE="all"
+                ;;
+        esac
+
         if [[ -z "$BOT_TOKEN" || -z "$CHAT_ID" ]]; then
             print_message "WARN" "$(t cfg_tg_not_configured)"
         fi
@@ -1504,13 +1515,9 @@ load_or_create_config() {
             ( send_telegram_message "⚠️ $(t cfg_gd_removed_tg)" "None" >/dev/null 2>&1 || true ) &
         fi
 
-        if [[ "$UPLOAD_METHOD" == "s3" ]]; then
-            if [[ -z "$S3_BUCKET" || -z "$S3_ACCESS_KEY" || -z "$S3_SECRET_KEY" ]]; then
-                print_message "WARN" "$(t cfg_s3_incomplete)"
-                print_message "WARN" "$(t cfg_s3_switch_tg)"
-                UPLOAD_METHOD="telegram"
-                config_updated=true
-            fi
+        # A broken first target must not redirect the archive or disable other targets.
+        if [[ "$UPLOAD_METHOD" == "s3" ]] && ! _s3_target_configured ""; then
+            print_message "WARN" "$(t cfg_s3_incomplete)"
         fi
 
         if $config_updated; then
@@ -2229,6 +2236,10 @@ _s3_set() {
     printf -v "$varname" '%s' "$value"
 }
 
+_s3_target_configured() {
+    [[ -n "$(_s3_var BUCKET "$1")" && -n "$(_s3_var ACCESS_KEY "$1")" && -n "$(_s3_var SECRET_KEY "$1")" ]]
+}
+
 _s3_label() {
     local num="$1"
     local name
@@ -2537,8 +2548,10 @@ send_s3_document() {
     local s3_prefix=$(_s3_var PREFIX "$s3_num")
     local s3_label=$(_s3_label "$s3_num")
 
+    S3_UPLOAD_ERROR=""
     if ! command -v aws &> /dev/null; then
-        print_message "ERROR" "$(t s3_aws_not_found)"
+        S3_UPLOAD_ERROR="$(t s3_aws_not_found)"
+        print_message "ERROR" "$S3_UPLOAD_ERROR"
         return 1
     fi
     local s3_endpoint_arg=""
@@ -2571,6 +2584,11 @@ send_s3_document() {
         fi
     done
 
+    # Only include known error codes in Telegram, never the raw CLI output.
+    S3_UPLOAD_ERROR="$(t s3_upload_err)"
+    if [[ "$s3_upload_output" =~ (AccessDenied|NoSuchBucket|InvalidAccessKeyId|SignatureDoesNotMatch|InvalidRegionName|ExpiredToken|RequestTimeout|SlowDown) ]]; then
+        S3_UPLOAD_ERROR="${S3_UPLOAD_ERROR%.} (${BASH_REMATCH[1]})"
+    fi
     print_message "ERROR" "$(t s3_upload_err) (${s3_label})"
     _s3_print_diagnosis "$s3_upload_output" "$s3_bucket" "$s3_region" "$s3_endpoint"
     return 1
@@ -3378,6 +3396,131 @@ _verify_failed() {
     exit 1
 }
 
+_backup_caption() {
+    local report_date="$1" backup_size="$2"
+    local backup_info=""
+    local db_mode_info=""
+    if [[ "$SKIP_PANEL_BACKUP" == "true" ]]; then
+        backup_info=$'\n'"• *$(t tg_bk_type)* $(t tg_only_bot)"
+    else
+        if [[ "$BOT_BACKUP_ENABLED" == "true" ]]; then
+            backup_info=$'\n'"• *$(t tg_bk_type)* $(t tg_type_full)"
+        else
+            backup_info=$'\n'"• *$(t tg_bk_type)* $(t tg_only_panel)"
+        fi
+        local rw_ver_disp="$REMNAWAVE_VERSION"
+        [[ "$rw_ver_disp" =~ ^[0-9] ]] && rw_ver_disp="v${rw_ver_disp}"
+        backup_info+=$'\n'"• *Remnawave:* ${rw_ver_disp}"
+
+        local rwp_bot_version=$(get_rwp_shop_version)
+        if [[ -n "$rwp_bot_version" ]]; then
+            backup_info+=$'\n'"• *$(t tg_bot_version)* v${rwp_bot_version}"
+        fi
+
+        if [[ "$DB_CONNECTION_TYPE" == "external" ]]; then
+            db_mode_info=$'\n'"• *$(t tg_db_type)* $(t tg_db_ext) (${DB_HOST})"
+        else
+            db_mode_info=$'\n'"• *$(t tg_db_type)* $(t tg_db_docker)"
+        fi
+    fi
+
+    local enc_info=$'\n'"• *$(t tg_verified)* $(t tg_verified_ok)"
+    [[ "$ENCRYPT_ENABLED" == "true" ]] && enc_info+=$'\n'"• *$(t tg_encryption)* $(t tg_enc_enabled)"
+    if [[ "${EXTRA_DONE_COUNT:-0}" -gt 0 ]]; then
+        enc_info+=$'\n'"• *$(t tg_extra)* ${EXTRA_DONE_COUNT} · $(_ui_human_size "$EXTRA_DONE_BYTES")"
+    fi
+    if [[ ${#EXTRA_SKIPPED[@]} -gt 0 ]]; then
+        enc_info+=$'\n'"⚠️ $(t tg_extra_skipped) $(printf '%s ' "${EXTRA_SKIPPED[@]}")"
+    fi
+    local bk_warn
+    for bk_warn in "${BACKUP_WARNINGS[@]}"; do
+        enc_info+=$'\n'"⚠️ ${bk_warn}"
+    done
+
+    local heading="📨 *$(t tg_bk_success)*"
+    [[ "$UPLOAD_METHOD" == "s3" ]] && heading="☁️ *$(t tg_bk_s3)*"
+    local caption="🛠 *Backup & Restore* v${VERSION}"$'\n'"💾 #backup_success"$'\n'"➖➖➖➖➖➖➖➖➖"
+    caption+=$'\n'"${heading}${backup_info}${db_mode_info}"$'\n'"• *$(t tg_size)* ${backup_size}"
+    caption+=$'\n'"• *$(t tg_date)* ${report_date}${enc_info}$(_usage_tg_lines)"
+    printf '%s' "$caption"
+}
+
+_upload_backup_s3() {
+    local report_date="$1" size="$2" file="$BACKUP_DIR/$BACKUP_FILE_FINAL"
+    local -a uploaded=() failed=()
+    local num label final_size
+    final_size=$(stat -c%s "$file" 2>/dev/null || echo 0)
+    while IFS= read -r num; do
+        label=$(_s3_label "$num")
+        if (( ${#label} > 100 )); then
+            label="${label:0:96}… #${num:-1}"
+        fi
+        if ! _s3_target_configured "$num"; then
+            print_message "ERROR" "$label — $(t cfg_s3_incomplete)"
+            failed+=("$label — $(t cfg_s3_incomplete)")
+            continue
+        fi
+        ui_spin_start "$(t s3_limit_checking) (${label})..."
+        if ! _s3_fits_limit "$num" "$final_size"; then
+            print_message "ERROR" "$S3_LIMIT_FAIL_TEXT"
+            failed+=("$label — $(t s3_limit_short)")
+            continue
+        fi
+        ui_spin_start "$(t bk_sending) (${label})..."
+        if send_s3_document "$file" "$num"; then
+            uploaded+=("$label")
+            S3_UPLOADED_NUMS+=("$num")
+        else
+            failed+=("$label — ${S3_UPLOAD_ERROR:-$(t s3_upload_err)}")
+        fi
+    done < <(_s3_configured_nums)
+
+    local message mode="None" keyboard="" item
+    if (( ${#uploaded[@]} > 0 && ${#failed[@]} == 0 &&
+          ${#BACKUP_WARNINGS[@]} == 0 && ${#EXTRA_SKIPPED[@]} == 0 )); then
+        print_message "SUCCESS" "$(t bk_s3_ok) $BACKUP_FILE_FINAL"
+        [[ "$S3_BACKUP_NOTIFY_MODE" == "errors_only" ]] && return 0
+        [[ -n "$BOT_TOKEN" && -n "$CHAT_ID" ]] || return 0
+        mode="MarkdownV2"
+        keyboard=$(donate_keyboard)
+        message=$(_backup_caption "$report_date" "$size")
+        if (( ${#uploaded[@]} > 1 )); then
+            message+=$'\n\n'"*$(t bk_s3_targets)*"
+            for item in "${uploaded[@]}"; do message+=$'\n'"✅ $item"; done
+        fi
+    else
+        if (( ${#uploaded[@]} == 0 )); then
+            print_message "ERROR" "$(t bk_s3_err) $BACKUP_FILE_FINAL"
+            message="❌ $(t bk_s3_err) #backup_error"
+            if (( ${#failed[@]} == 0 )); then
+                failed+=("$(t cfg_s3_incomplete)")
+            fi
+        else
+            print_message "WARN" "$(t bk_s3_warning) $BACKUP_FILE_FINAL"
+            message="⚠️ $(t bk_s3_warning) #backup_warning"
+        fi
+        message+=$'\n'"$(t tg_date) $report_date"$'\n'"$BACKUP_FILE_FINAL ($size)"
+        for item in "${uploaded[@]}"; do message+=$'\n'"✅ $item"; done
+        for item in "${failed[@]}"; do message+=$'\n'"❌ $item"; done
+        for item in "${BACKUP_WARNINGS[@]}"; do message+=$'\n'"⚠️ $item"; done
+        if (( ${#EXTRA_SKIPPED[@]} > 0 )); then
+            message+=$'\n'"⚠️ $(t bk_s3_skipped) (${#EXTRA_SKIPPED[@]})"
+            for item in "${EXTRA_SKIPPED[@]:0:5}"; do
+                message+=$'\n'"• ${item:0:160}"
+                (( ${#item} > 160 )) && message+="…"
+            done
+            (( ${#EXTRA_SKIPPED[@]} > 5 )) && message+=$'\n'"…"
+        fi
+        [[ -n "$BOT_TOKEN" && -n "$CHAT_ID" ]] || return 0
+    fi
+
+    if send_telegram_message "$message" "$mode" "$keyboard"; then
+        print_message "SUCCESS" "$(t bk_s3_notify_ok)"
+    else
+        print_message "ERROR" "$(t bk_s3_notify_fail)"
+    fi
+}
+
 _create_backup_run() {
     LOG_CATEGORY="backup"
     log_write "INFO" "=== backup started (v${VERSION}) ==="
@@ -3565,46 +3708,6 @@ METAEOF
     local DATE=$(date +'%Y-%m-%d %H:%M:%S')
     local backup_size=$(du -h "$BACKUP_DIR/$BACKUP_FILE_FINAL" | awk '{print $1}')
     
-    local backup_info=""
-    local db_mode_info=""
-    if [[ "$SKIP_PANEL_BACKUP" == "true" ]]; then
-        backup_info=$'\n'"• *$(t tg_bk_type)* $(t tg_only_bot)"
-    else
-        if [[ "$BOT_BACKUP_ENABLED" == "true" ]]; then
-            backup_info=$'\n'"• *$(t tg_bk_type)* $(t tg_type_full)"
-        else
-            backup_info=$'\n'"• *$(t tg_bk_type)* $(t tg_only_panel)"
-        fi
-        local rw_ver_disp="$REMNAWAVE_VERSION"
-        [[ "$rw_ver_disp" =~ ^[0-9] ]] && rw_ver_disp="v${rw_ver_disp}"
-        backup_info+=$'\n'"• *Remnawave:* ${rw_ver_disp}"
-
-        local rwp_bot_version=$(get_rwp_shop_version)
-        if [[ -n "$rwp_bot_version" ]]; then
-            backup_info+=$'\n'"• *$(t tg_bot_version)* v${rwp_bot_version}"
-        fi
-
-        if [[ "$DB_CONNECTION_TYPE" == "external" ]]; then
-            db_mode_info=$'\n'"• *$(t tg_db_type)* $(t tg_db_ext) (${DB_HOST})"
-        else
-            db_mode_info=$'\n'"• *$(t tg_db_type)* $(t tg_db_docker)"
-        fi
-    fi
-
-    local enc_info=$'\n'"• *$(t tg_verified)* $(t tg_verified_ok)"
-    [[ "$ENCRYPT_ENABLED" == "true" ]] && enc_info+=$'\n'"• *$(t tg_encryption)* $(t tg_enc_enabled)"
-    if [[ "${EXTRA_DONE_COUNT:-0}" -gt 0 ]]; then
-        enc_info+=$'\n'"• *$(t tg_extra)* ${EXTRA_DONE_COUNT} · $(_ui_human_size "$EXTRA_DONE_BYTES")"
-    fi
-    if [[ ${#EXTRA_SKIPPED[@]} -gt 0 ]]; then
-        enc_info+=$'\n'"⚠️ $(t tg_extra_skipped) $(printf '%s ' "${EXTRA_SKIPPED[@]}")"
-    fi
-    local bk_warn
-    for bk_warn in "${BACKUP_WARNINGS[@]}"; do
-        enc_info+=$'\n'"⚠️ ${bk_warn}"
-    done
-    local caption_text="🛠 *Backup & Restore* v${VERSION}"$'\n'"💾 #backup_success"$'\n'"➖➖➖➖➖➖➖➖➖"$'\n'"📨 *$(t tg_bk_success)*${backup_info}${db_mode_info}"$'\n'"• *$(t tg_size)* ${backup_size}"$'\n'"• *$(t tg_date)* ${DATE}${enc_info}"
-    
     if [[ -f "$BACKUP_DIR/$BACKUP_FILE_FINAL" ]]; then
         if [[ "$UPLOAD_METHOD" == "telegram" ]]; then
             local file_size_bytes
@@ -3614,73 +3717,13 @@ METAEOF
                 print_message "ERROR" "$(printf "$(t bk_tg_big)" "$backup_size")"
                 print_message "INFO" "$(t bk_saved_local) ${BOLD}${BACKUP_DIR}/${BACKUP_FILE_FINAL}${RESET}"
                 send_telegram_message "⚠️ $(printf "$(t bk_tg_big_notify)" "$backup_size")" "None" 2>/dev/null
-            elif caption_text+="$(_usage_tg_lines)"; send_telegram_document "$BACKUP_DIR/$BACKUP_FILE_FINAL" "$caption_text" "$(donate_keyboard)"; then
+            elif send_telegram_document "$BACKUP_DIR/$BACKUP_FILE_FINAL" "$(_backup_caption "$DATE" "$backup_size")" "$(donate_keyboard)"; then
                 print_message "SUCCESS" "$(t bk_tg_ok)"
             else
                 echo -e "${RED}❌ $(t bk_tg_err)${RESET}"
             fi
         elif [[ "$UPLOAD_METHOD" == "s3" ]]; then
-            local s3_ok_labels=()
-            local s3_fail_labels=()
-            local s3_limit_msgs=()
-            local s3_num
-            while IFS= read -r s3_num; do
-                local s3_chk_bucket=$(_s3_var BUCKET "$s3_num")
-                local s3_chk_access=$(_s3_var ACCESS_KEY "$s3_num")
-                local s3_chk_secret=$(_s3_var SECRET_KEY "$s3_num")
-                if [[ -z "$s3_chk_bucket" || -z "$s3_chk_access" || -z "$s3_chk_secret" ]]; then
-                    continue
-                fi
-                local s3_lbl=$(_s3_label "$s3_num")
-                local final_size
-                final_size=$(stat -c%s "$BACKUP_DIR/$BACKUP_FILE_FINAL" 2>/dev/null || echo 0)
-                ui_spin_start "$(t s3_limit_checking) (${s3_lbl})..."
-                if ! _s3_fits_limit "$s3_num" "$final_size"; then
-                    ui_spin_stop
-                    print_message "ERROR" "$S3_LIMIT_FAIL_TEXT"
-                    log_write "ERROR" "S3 ${s3_lbl}: limit reached, upload skipped"
-                    s3_fail_labels+=("${s3_lbl} ($(t s3_limit_short))")
-                    s3_limit_msgs+=("$S3_LIMIT_FAIL_TEXT")
-                    continue
-                fi
-                ui_spin_start "$(t bk_sending) (${s3_lbl})..."
-                if send_s3_document "$BACKUP_DIR/$BACKUP_FILE_FINAL" "$s3_num"; then
-                    s3_ok_labels+=("$s3_lbl")
-                    S3_UPLOADED_NUMS+=("$s3_num")
-                else
-                    s3_fail_labels+=("$s3_lbl")
-                fi
-            done < <(_s3_configured_nums)
-
-            local lim_msg
-            for lim_msg in "${s3_limit_msgs[@]}"; do
-                send_telegram_message "⚠️ ${lim_msg}" "None" || true
-            done
-
-            if [[ ${#s3_ok_labels[@]} -gt 0 ]]; then
-                print_message "SUCCESS" "$(t bk_s3_ok)"
-                local tg_success_message="🛠 *Backup & Restore* v${VERSION}"$'\n'"💾 #backup_success"$'\n'"➖➖➖➖➖➖➖➖➖"$'\n'"☁️ *$(t tg_bk_s3)*${backup_info}${db_mode_info}"$'\n'"• *$(t tg_size)* ${backup_size}"$'\n'"• *$(t tg_date)* ${DATE}${enc_info}""$(_usage_tg_lines)"
-
-                if [[ $(( ${#s3_ok_labels[@]} + ${#s3_fail_labels[@]} )) -gt 1 ]]; then
-                    tg_success_message+=$'\n'$'\n'"*$(t bk_s3_targets)*"
-                    local lbl
-                    for lbl in "${s3_ok_labels[@]}"; do
-                        tg_success_message+=$'\n'"✅ ${lbl}"
-                    done
-                    for lbl in "${s3_fail_labels[@]}"; do
-                        tg_success_message+=$'\n'"❌ ${lbl}"
-                    done
-                fi
-
-                if send_telegram_message "$tg_success_message" "MarkdownV2" "$(donate_keyboard)"; then
-                    print_message "SUCCESS" "$(t bk_s3_notify_ok)"
-                else
-                    print_message "ERROR" "$(t bk_s3_notify_fail)"
-                fi
-            else
-                echo -e "${RED}❌ $(t bk_s3_err)${RESET}"
-                send_telegram_message "❌ $(t bk_s3_err_tg)" "None"
-            fi
+            _upload_backup_s3 "$DATE" "$backup_size"
         else
             print_message "WARN" "$(t bk_unknown_method) ${BOLD}${UPLOAD_METHOD}${RESET}. $(t bk_not_sent)"
             send_telegram_message "❌ $(t bk_unknown_method) ${BOLD}${UPLOAD_METHOD}${RESET}" "None"
@@ -3717,12 +3760,7 @@ METAEOF
     if [[ "$UPLOAD_METHOD" == "s3" ]]; then
         local s3_ret_num
         while IFS= read -r s3_ret_num; do
-            local s3_ret_chk_bucket=$(_s3_var BUCKET "$s3_ret_num")
-            local s3_ret_chk_access=$(_s3_var ACCESS_KEY "$s3_ret_num")
-            local s3_ret_chk_secret=$(_s3_var SECRET_KEY "$s3_ret_num")
-            if [[ -z "$s3_ret_chk_bucket" || -z "$s3_ret_chk_access" || -z "$s3_ret_chk_secret" ]]; then
-                continue
-            fi
+            _s3_target_configured "$s3_ret_num" || continue
             local s3_ret_lbl=$(_s3_label "$s3_ret_num")
             if ! _s3_was_uploaded "$s3_ret_num"; then
                 print_message "WARN" "$(t bk_s3_cleanup_skipped) (${s3_ret_lbl})"
@@ -3746,6 +3784,7 @@ METAEOF
         print_message "SUCCESS" "$(t bk_s3_retention_ok)"
         local s3_usage_num
         while IFS= read -r s3_usage_num; do
+            _s3_target_configured "$s3_usage_num" || continue
             _s3_measure_usage "$s3_usage_num" >/dev/null 2>&1 || true
         done < <(_s3_configured_nums)
     fi
@@ -5076,6 +5115,7 @@ settings_telegram() {
         ui_menu_add 3 "$(t st_tg_change_thread)"
         ui_menu_add 4 "$(t st_tg_change_proxy)"
         ui_menu_add 5 "$(t st_tg_test_msg)"
+        ui_menu_add 6 "$(t st_tg_s3_notify) · $(t "st_tg_s3_$S3_BACKUP_NOTIFY_MODE")"
         ui_menu_gap
         ui_menu_add 0 "$(t back)"
         ui_menu_choose telegram_choice
@@ -5086,6 +5126,23 @@ settings_telegram() {
             continue
         fi
         case $telegram_choice in
+            6)
+                local notify_choice current=1
+                [[ "$S3_BACKUP_NOTIFY_MODE" == "errors_only" ]] && current=2
+                ui_menu_reset
+                ui_menu_add 1 "$(t st_tg_s3_all)"
+                ui_menu_add 2 "$(t st_tg_s3_errors_only)"
+                ui_menu_gap
+                ui_menu_add 0 "$(t back)"
+                ui_menu_footer "$(t st_tg_s3_hint)"
+                ui_menu_choose notify_choice "$current"
+                case "$notify_choice" in
+                    1) S3_BACKUP_NOTIFY_MODE="all"; save_config ;;
+                    2) S3_BACKUP_NOTIFY_MODE="errors_only"; save_config ;;
+                    0) continue ;;
+                    *) print_message "ERROR" "$(t invalid_input_select)" ;;
+                esac
+                ;;
             5)
                 if [[ -z "$BOT_TOKEN" || -z "$CHAT_ID" ]]; then
                     print_message "ERROR" "$(t st_tg_test_msg_nocfg)"
@@ -5909,7 +5966,7 @@ create_extra_backup() {
         ui_spin_stop
         rm -f "$BACKUP_DIR/$archive"
         print_message "ERROR" "$(t ex_arch_err) $rc"
-        log_write "ERROR" "extra paths archive failed: tar exit $rc"
+        log_write "ERROR" "extra paths archive failed: tar exit $rc, skipped: ${included[*]}"
         EXTRA_SKIPPED+=("${included[@]}")
         return 0
     fi

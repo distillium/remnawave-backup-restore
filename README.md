@@ -72,6 +72,21 @@ Requires root. After installation, open the menu with `rw-backup`.
 </details>
 
 <details>
+<summary><b>S3 backup notifications</b></summary>
+<br>
+
+Choose when to send a report under **Settings → Telegram → S3 backup reports**. This setting is saved in `config.env` and applies to manual and scheduled backups.
+
+- `S3_BACKUP_NOTIFY_MODE=all` (default) sends a report after every run.
+- `S3_BACKUP_NOTIFY_MODE=errors_only` sends only errors and warnings. Successful uploads are still recorded in `logs/backup.log`.
+
+If one of two buckets rejects the archive or the backup skips the bot or extra files, you get a single warning. If all uploads fail, you get an error. When S3 is selected in the config, the script skips incomplete targets and tries the others without redirecting the archive to Telegram.
+
+Direct Telegram uploads, test messages, restore notifications and update notices are unchanged.
+
+</details>
+
+<details>
 <summary><b>Selective restore</b></summary>
 <br>
 
