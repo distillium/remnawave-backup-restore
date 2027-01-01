@@ -3613,7 +3613,7 @@ METAEOF
             if [[ "$file_size_bytes" -gt "$max_tg_size" ]]; then
                 print_message "ERROR" "$(printf "$(t bk_tg_big)" "$backup_size")"
                 print_message "INFO" "$(t bk_saved_local) ${BOLD}${BACKUP_DIR}/${BACKUP_FILE_FINAL}${RESET}"
-                send_telegram_message "⚠️ $(printf "$(t bk_tg_big_notify)" "$backup_size")" "None" 2>/dev/null
+                send_telegram_message "⚠️ $(printf "$(t bk_tg_big_notify)" "$backup_size")" "None" 2>/dev/null || true
             elif caption_text+="$(_usage_tg_lines)"; send_telegram_document "$BACKUP_DIR/$BACKUP_FILE_FINAL" "$caption_text" "$(donate_keyboard)"; then
                 print_message "SUCCESS" "$(t bk_tg_ok)"
             else
@@ -3679,11 +3679,11 @@ METAEOF
                 fi
             else
                 echo -e "${RED}❌ $(t bk_s3_err)${RESET}"
-                send_telegram_message "❌ $(t bk_s3_err_tg)" "None"
+                send_telegram_message "❌ $(t bk_s3_err_tg)" "None" || true
             fi
         else
             print_message "WARN" "$(t bk_unknown_method) ${BOLD}${UPLOAD_METHOD}${RESET}. $(t bk_not_sent)"
-            send_telegram_message "❌ $(t bk_unknown_method) ${BOLD}${UPLOAD_METHOD}${RESET}" "None"
+            send_telegram_message "❌ $(t bk_unknown_method) ${BOLD}${UPLOAD_METHOD}${RESET}" "None" || true
         fi
     else
         echo -e "${RED}❌ $(t bk_file_missing) ${BOLD}${BACKUP_DIR}/${BACKUP_FILE_FINAL}${RESET}. $(t bk_impossible)${RESET}"
